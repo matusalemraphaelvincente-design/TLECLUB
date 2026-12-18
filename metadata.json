@@ -1,0 +1,8 @@
+{
+  "name": "THE LUMINARIES",
+  "description": "Driven by Skill. Defined by Leadership. Complete organizational management system and public website for THE LUMINARIES.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
