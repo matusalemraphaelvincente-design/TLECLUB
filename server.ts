@@ -316,6 +316,10 @@ async function start() {
   app.use('/api/admin/website', dataLimiter);
   app.use('/api/public/website', dataLimiter);
 
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
   app.get('/api/auth/session', async (req, res) => {
     try {
       const session = await readSession(req);
@@ -496,6 +500,15 @@ async function start() {
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`THE LUMINARIES server listening on port ${port}.`);
   });
+
+  const shutdown = () => {
+    httpServer.close(() => {
+      db.close();
+      process.exit(0);
+    });
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 start().catch((error: unknown) => {
