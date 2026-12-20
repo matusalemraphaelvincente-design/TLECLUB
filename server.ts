@@ -6,13 +6,20 @@ import dotenv from 'dotenv';
 import express, { type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import { createServer as createViteServer } from 'vite';
+import { isDuplicateKeyError, type AppDatabase } from './server/databaseTypes';
 import { LocalDatabase } from './server/localDatabase';
+import { LocalMediaStore, PostgresMediaStore, SupabaseMediaStore, type MediaStore } from './server/mediaStore';
+import { PostgresDatabase } from './server/postgresDatabase';
 import { registerDataApi, type ApiSession } from './server/dataApi';
 import { registerWebsiteManagement } from './server/websiteManagement';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(ROOT, '.env.local') });
 dotenv.config({ path: path.join(ROOT, '.env') });
+const databaseUrl = process.env.DATABASE_URL?.trim();
+const supabaseUrl = process.env.SUPABASE_URL?.trim();
+const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+const supabaseBucket = process.env.SUPABASE_STORAGE_BUCKET?.trim() || 'luminaries-media';
 const databaseFilename = process.env.DATABASE_PATH
   ? path.resolve(ROOT, process.env.DATABASE_PATH)
   : path.join(
@@ -20,7 +27,19 @@ const databaseFilename = process.env.DATABASE_PATH
       'The Luminaries',
       'luminaries.sqlite',
     );
-const db = new LocalDatabase(databaseFilename);
+let db: AppDatabase;
+let mediaStore: MediaStore;
+if (databaseUrl) {
+  const postgresDb = new PostgresDatabase(databaseUrl);
+  db = postgresDb;
+  mediaStore =
+    supabaseUrl && supabaseServiceRoleKey
+      ? new SupabaseMediaStore(supabaseUrl, supabaseServiceRoleKey, supabaseBucket)
+      : new PostgresMediaStore(postgresDb.getPool());
+} else {
+  db = new LocalDatabase(databaseFilename);
+  mediaStore = new LocalMediaStore(path.join(path.dirname(databaseFilename), 'website-media'));
+}
 const ADMIN_UID = 'luminaries-admin';
 const ADMIN_CONFIG_KEY = 'usernameAdmin';
 const SESSION_COOKIE = 'luminaries_session';
@@ -141,7 +160,7 @@ function clearSessionCookie(res: Response): void {
 
 async function createSession(uid: string, username: string, authVersion: number): Promise<string> {
   const token = randomBytes(32).toString('base64url');
-  db.createSession({
+  await db.createSession({
     tokenHash: tokenDigest(token),
     uid,
     username,
@@ -156,7 +175,7 @@ async function readSession(req: Request): Promise<ApiSession | null> {
   if (!token || !/^[A-Za-z0-9_-]{40,60}$/.test(token)) return null;
 
   const tokenHash = tokenDigest(token);
-  const storedSession = db.getSession(tokenHash);
+  const storedSession = await db.getSession(tokenHash);
   if (!storedSession) return null;
   if (
     typeof storedSession.uid !== 'string' ||
@@ -165,28 +184,28 @@ async function readSession(req: Request): Promise<ApiSession | null> {
     !Number.isFinite(storedSession.expiresAt) ||
     storedSession.expiresAt <= Date.now()
   ) {
-    db.deleteSession(tokenHash);
+    await db.deleteSession(tokenHash);
     return null;
   }
 
-  const credential = db.getCredential(storedSession.username);
+  const credential = await db.getCredential(storedSession.username);
   if (
     !credential ||
     credential.uid !== storedSession.uid ||
     credential?.status !== 'active' ||
     credential?.authVersion !== storedSession.authVersion
   ) {
-    db.deleteSession(tokenHash);
+    await db.deleteSession(tokenHash);
     return null;
   }
 
-  const profile = db.getDocument(`users/${storedSession.uid}`) || null;
+  const profile = (await db.getDocument(`users/${storedSession.uid}`)) || null;
   if (profile && profile.authVersion !== storedSession.authVersion) {
-    db.deleteSession(tokenHash);
+    await db.deleteSession(tokenHash);
     return null;
   }
 
-  const adminConfig = db.getConfig(ADMIN_CONFIG_KEY);
+  const adminConfig = await db.getConfig(ADMIN_CONFIG_KEY);
   const isAdmin = Boolean(
     credential.isAdmin === true &&
       storedSession.uid === adminConfig?.adminUid &&
@@ -196,11 +215,11 @@ async function readSession(req: Request): Promise<ApiSession | null> {
       profile?.membershipStatus === 'active',
   );
   if (profile?.role === 'principal' && !isAdmin) {
-    db.deleteSession(tokenHash);
+    await db.deleteSession(tokenHash);
     return null;
   }
   if (credential.isAdmin === true && !isAdmin) {
-    db.deleteSession(tokenHash);
+    await db.deleteSession(tokenHash);
     return null;
   }
 
@@ -220,13 +239,13 @@ async function requireSession(req: Request): Promise<ApiSession> {
 }
 
 async function bootstrapAdmin(adminUsername: string, adminPassword: string) {
-  const previousConfig = db.getConfig(ADMIN_CONFIG_KEY);
+  const previousConfig = await db.getConfig(ADMIN_CONFIG_KEY);
   const previousUsername =
     typeof previousConfig?.username === 'string' ? previousConfig.username : '';
   const previousAuthVersion =
     typeof previousConfig?.authVersion === 'number' ? previousConfig.authVersion : 0;
-  const previousCredentials = previousUsername ? db.getCredential(previousUsername) : undefined;
-  const currentCredentials = db.getCredential(adminUsername);
+  const previousCredentials = previousUsername ? await db.getCredential(previousUsername) : undefined;
+  const currentCredentials = await db.getCredential(adminUsername);
   if (currentCredentials && currentCredentials.uid !== ADMIN_UID) {
     throw new Error('ADMIN_USERNAME is already assigned to a member account.');
   }
@@ -244,13 +263,13 @@ async function bootstrapAdmin(adminUsername: string, adminPassword: string) {
       ? previousAuthVersion + (passwordUnchanged ? 0 : 1)
       : previousAuthVersion + 1;
 
-  const existingProfile = db.getDocument(`users/${ADMIN_UID}`);
+  const existingProfile = await db.getDocument(`users/${ADMIN_UID}`);
   const createdAt = existingProfile?.createdAt || { __op: 'serverTimestamp' };
-  db.withTransaction(() => {
+  await db.withTransaction(async (tx) => {
     if (previousUsername && previousUsername !== adminUsername && previousCredentials?.isAdmin) {
-      db.deleteCredential(previousUsername);
+      await tx.deleteCredential(previousUsername);
     }
-    db.saveCredential({
+    await tx.saveCredential({
       username: adminUsername,
       uid: ADMIN_UID,
       passwordSalt: salt.toString('base64'),
@@ -259,19 +278,21 @@ async function bootstrapAdmin(adminUsername: string, adminPassword: string) {
       isAdmin: true,
       status: 'active',
     });
-    db.saveConfig(ADMIN_CONFIG_KEY, {
+    await tx.saveConfig(ADMIN_CONFIG_KEY, {
       adminUid: ADMIN_UID,
       username: adminUsername,
       authVersion,
       updatedAt: Date.now(),
     });
-    db.setDocument(`users/${ADMIN_UID}`, makeProfile(adminUsername, authVersion, createdAt));
+    await tx.setDocument(`users/${ADMIN_UID}`, makeProfile(adminUsername, authVersion, createdAt));
   });
 }
 
 async function start() {
   const adminUsername = normalizeUsername(process.env.ADMIN_USERNAME);
   const adminPassword = validatePassword(process.env.ADMIN_PASSWORD, 12);
+  await db.init();
+  await mediaStore.init();
   await bootstrapAdmin(adminUsername, adminPassword);
 
   const app = express();
@@ -345,7 +366,7 @@ async function start() {
     try {
       const token = getCookie(req, SESSION_COOKIE);
       if (token && /^[A-Za-z0-9_-]{40,60}$/.test(token)) {
-        db.deleteSession(tokenDigest(token));
+        await db.deleteSession(tokenDigest(token));
       }
       clearSessionCookie(res);
       res.json({ ok: true });
@@ -360,7 +381,7 @@ async function start() {
       const password = validatePassword(req.body?.password);
       if (username === adminUsername) throw new HttpError(409, 'That username is unavailable.');
 
-      const settings = db.getDocument('settings/organization');
+      const settings = await db.getDocument('settings/organization');
       if (settings?.allowPublicRegistration === false) {
         throw new HttpError(403, 'Public registration is currently closed.');
       }
@@ -369,7 +390,7 @@ async function start() {
       const passwordHash = await derivePassword(password, salt);
       const uid = randomUUID();
       try {
-        db.createCredential({
+        await db.createCredential({
           username,
           uid,
           passwordSalt: salt.toString('base64'),
@@ -379,7 +400,7 @@ async function start() {
           status: 'active',
         });
       } catch (error) {
-        if (error instanceof Error && error.message.includes('UNIQUE constraint failed: auth_credentials.username')) {
+        if (isDuplicateKeyError(error, 'UNIQUE constraint failed: auth_credentials.username')) {
           throw new HttpError(409, 'That username is unavailable.');
         }
         throw error;
@@ -389,7 +410,7 @@ async function start() {
         setSessionCookie(res, token);
         res.status(201).json({ ok: true });
       } catch (error) {
-        db.deleteCredential(username);
+        await db.deleteCredential(username);
         throw error;
       }
     } catch (error) {
@@ -401,7 +422,7 @@ async function start() {
     try {
       const username = normalizeUsername(req.body?.username);
       const password = validatePassword(req.body?.password, 1);
-      const credential = db.getCredential(username);
+      const credential = await db.getCredential(username);
       if (
         !credential ||
         credential.status !== 'active' ||
@@ -439,29 +460,29 @@ async function start() {
         throw new HttpError(400, 'Use the configured administrator secret to change the admin password.');
       }
 
-      const credential = db.getCredential(username);
+      const credential = await db.getCredential(username);
       if (!credential || credential.isAdmin === true || credential.status !== 'active') {
         throw new HttpError(404, 'Member account not found.');
       }
 
       const profilePath = `users/${credential.uid}`;
-      const profile = db.getDocument(profilePath);
+      const profile = await db.getDocument(profilePath);
       const newAuthVersion = credential.authVersion + 1;
       const salt = randomBytes(16);
       const passwordHash = await derivePassword(password, salt);
-      db.withTransaction(() => {
-        db.updateCredential(username, {
+      await db.withTransaction(async (tx) => {
+        await tx.updateCredential(username, {
           passwordSalt: salt.toString('base64'),
           passwordHash: passwordHash.toString('base64'),
           authVersion: newAuthVersion,
         });
         if (profile) {
-          db.updateDocument(profilePath, {
+          await tx.updateDocument(profilePath, {
             authVersion: newAuthVersion,
             updatedAt: { __op: 'serverTimestamp' },
           });
         }
-        db.deleteSessionsForUser(credential.uid);
+        await tx.deleteSessionsForUser(credential.uid);
       });
       res.json({ message: 'Password reset. Give the new password to the member securely.' });
     } catch (error) {
@@ -470,12 +491,7 @@ async function start() {
   });
 
   registerDataApi(app, db, readSession);
-  registerWebsiteManagement(
-    app,
-    db,
-    readSession,
-    path.join(path.dirname(databaseFilename), 'website-media'),
-  );
+  registerWebsiteManagement(app, db, readSession, mediaStore);
 
   const httpServer = createHttpServer(app);
   const isProduction = process.argv.includes('--production');
@@ -498,13 +514,17 @@ async function start() {
 
   const port = Number(process.env.PORT) || 3000;
   httpServer.listen(port, '0.0.0.0', () => {
-    console.log(`THE LUMINARIES server listening on port ${port}.`);
+    const mode = databaseUrl
+      ? supabaseUrl && supabaseServiceRoleKey
+        ? 'Supabase Postgres + Storage'
+        : 'Postgres (database + media)'
+      : 'Local SQLite';
+    console.log(`THE LUMINARIES server listening on port ${port} (${mode}).`);
   });
 
   const shutdown = () => {
     httpServer.close(() => {
-      db.close();
-      process.exit(0);
+      void db.close().finally(() => process.exit(0));
     });
   };
   process.once('SIGTERM', shutdown);

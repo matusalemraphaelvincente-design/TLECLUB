@@ -1,5 +1,5 @@
 import type { Express, Request, Response } from 'express';
-import { LocalDatabase, type StoredDocument } from './localDatabase';
+import type { AppDatabase, StoredDocument } from './databaseTypes';
 
 type DocumentData = Record<string, any>;
 
@@ -1062,14 +1062,14 @@ function applyOrdering(documents: StoredDocument[], constraints: Constraint[]): 
 
 export function registerDataApi(
   app: Express,
-  db: LocalDatabase,
+  db: AppDatabase,
   readSession: SessionReader,
 ): void {
   app.post('/api/data/get', async (request, response) => {
     try {
       const session = await readSession(request);
       const parts = validatePath(request.body?.path, true);
-      const data = db.getDocument(parts.join('/'));
+      const data = await db.getDocument(parts.join('/'));
       if (!canReadDocument(session, parts, data)) fail(403, 'You cannot read this data.');
       response.json({ exists: data !== undefined, ...(data ? { data: serializeValue(data) } : {}) });
     } catch (error) {
@@ -1131,7 +1131,7 @@ export function registerDataApi(
       );
       const requestedLimit = limitConstraint?.value || 500;
       const documents = applyOrdering(
-        db.listDocuments(parts.join('/'))
+        (await db.listDocuments(parts.join('/')))
           .filter((document) => canReadDocument(session, [...parts, document.id], document.data))
           .filter((document) =>
             parts[0] !== 'users' ||
@@ -1149,7 +1149,7 @@ export function registerDataApi(
     }
   });
 
-  const commit = (operationsInput: unknown, session: ApiSession | null): void => {
+  const commit = async (operationsInput: unknown, session: ApiSession | null): Promise<void> => {
     if (!Array.isArray(operationsInput) || operationsInput.length === 0 || operationsInput.length > 500) {
       fail(400, 'A batch must contain between 1 and 500 operations.');
     }
@@ -1176,10 +1176,10 @@ export function registerDataApi(
       if (operation.data) operation.data = decodeValue(operation.data) as Record<string, unknown>;
     }
 
-    db.withTransaction(() => {
+    await db.withTransaction(async (tx) => {
       const snapshots = new Map<string, DocumentData | undefined>();
       for (const operation of operations) {
-        snapshots.set(operation.path, db.getDocument(operation.path));
+        snapshots.set(operation.path, await tx.getDocument(operation.path));
       }
       for (const operation of operations) {
         if (!ballot) {
@@ -1262,18 +1262,18 @@ export function registerDataApi(
         const selectedOption = poll.options.find(
           (option) => (option as Record<string, unknown>).id === optionId,
         ) as Record<string, unknown>;
-        db.setDocument(ballot.path, {
+        await tx.setDocument(ballot.path, {
           voterUid: session.uid,
           voterName: String(session.profile?.displayName || session.username).slice(0, 120),
           optionId,
           optionLabel: String(selectedOption.label || '').slice(0, 200),
           castAt: { __op: 'serverTimestamp' },
         });
-        db.updateDocument(pollUpdate.path, {
+        await tx.updateDocument(pollUpdate.path, {
           totalVotes: { __op: 'increment', amount: 1 },
           updatedAt: { __op: 'serverTimestamp' },
         });
-        db.updateDocument(tallyUpdate.path, {
+        await tx.updateDocument(tallyUpdate.path, {
           count: { __op: 'increment', amount: 1 },
           updatedAt: { __op: 'serverTimestamp' },
         });
@@ -1281,11 +1281,11 @@ export function registerDataApi(
       }
 
       for (const operation of operations) {
-        if (operation.operation === 'delete') db.deleteDocument(operation.path);
+        if (operation.operation === 'delete') await tx.deleteDocument(operation.path);
         else if (operation.operation === 'update') {
-          db.updateDocument(operation.path, operation.data || {});
+          await tx.updateDocument(operation.path, operation.data || {});
         } else {
-          db.setDocument(operation.path, operation.data || {}, operation.merge === true);
+          await tx.setDocument(operation.path, operation.data || {}, operation.merge === true);
         }
       }
     });

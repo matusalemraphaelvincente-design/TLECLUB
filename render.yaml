@@ -1,26 +1,26 @@
-# Render Blueprint for THE LUMINARIES (full-stack Node.js + SQLite)
+# Render Blueprint for THE LUMINARIES (Free Web Service + Supabase Postgres & Storage)
 # Docs: https://render.com/docs/blueprint-spec
 services:
   - type: web
     name: the-luminaries
     runtime: node
-    plan: starter # Required for persistent disks (free plan wipes local files on redeploy)
+    plan: free # Data stays permanent when DATABASE_URL points to Supabase Postgres
     buildCommand: npm ci --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /api/health
     autoDeploy: true
-    disk:
-      name: luminaries-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: NODE_ENV
         value: production
       - key: NODE_VERSION
         value: "24"
-      - key: DATABASE_PATH
-        value: /var/data/luminaries.sqlite
       - key: ADMIN_USERNAME
         sync: false # Set privately in the Render dashboard (3-32 chars, e.g. admin)
       - key: ADMIN_PASSWORD
         sync: false # Set privately in the Render dashboard (at least 12 characters)
+      - key: DATABASE_URL
+        sync: false # Supabase Session Pooler URI (IPv4-compatible for Render)
+      - key: SUPABASE_URL
+        sync: false # https://<project-ref>.supabase.co (for private Storage bucket uploads)
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false # Supabase service_role secret key (server-side only, never in VITE_*)

@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import express, { type Express, type Request, type Response } from 'express';
 import multer from 'multer';
@@ -9,7 +8,8 @@ import type {
   WebsiteContentVersion,
   WebsiteManagementState,
 } from '../src/types';
-import { LocalDatabase } from './localDatabase';
+import type { AppDatabase } from './databaseTypes';
+import type { MediaStore } from './mediaStore';
 import { canManageWebsite, type ApiSession } from './dataApi';
 
 const DRAFT_KEY = 'websiteDraft';
@@ -139,14 +139,14 @@ function validModelUrl(value: unknown): value is string {
     ['.glb', '.gltf'].includes(path.posix.extname(assetPath).toLowerCase());
 }
 
-function modelPackageDirectory(mediaDirectory: string, modelId: string): string {
+function modelPackagePrefix(modelId: string): string {
   if (!validModelId(modelId)) fail(404, 'The requested 3D model was not found.');
-  return path.join(mediaDirectory, 'models', modelId);
+  return `models/${modelId}`;
 }
 
-function modelAssetPath(mediaDirectory: string, modelId: string, assetPath: unknown): string {
+function modelAssetKey(modelId: string, assetPath: unknown): string {
   const safePath = safeModelAssetPath(assetPath);
-  return path.join(modelPackageDirectory(mediaDirectory, modelId), ...safePath.split('/'));
+  return `${modelPackagePrefix(modelId)}/${safePath}`;
 }
 
 function modelAssetUrl(prefix: 'admin' | 'public', modelId: string, assetPath: string): string {
@@ -154,9 +154,9 @@ function modelAssetUrl(prefix: 'admin' | 'public', modelId: string, assetPath: s
   return `/api/${prefix}/website/models/${modelId}/${encodedPath}`;
 }
 
-function mediaPath(directory: string, mediaId: string): string {
+function mediaKey(mediaId: string): string {
   if (!validMediaId(mediaId)) fail(404, 'The requested image was not found.');
-  return path.join(directory, mediaId);
+  return mediaId;
 }
 
 function isImageBuffer(type: string, buffer: Buffer): boolean {
@@ -571,8 +571,8 @@ function validateWebsiteContent(value: unknown): WebsiteContent {
   };
 }
 
-function readVersion(db: LocalDatabase): WebsiteContentVersion | null {
-  const published = db.getConfig(PUBLISHED_KEY);
+async function readVersion(db: AppDatabase): Promise<WebsiteContentVersion | null> {
+  const published = await db.getConfig(PUBLISHED_KEY);
   if (!published || !isRecord(published.content) || typeof published.id !== 'string') return null;
   return {
     id: published.id,
@@ -582,14 +582,14 @@ function readVersion(db: LocalDatabase): WebsiteContentVersion | null {
   };
 }
 
-function readState(db: LocalDatabase): WebsiteManagementState {
-  const draft = db.getConfig(DRAFT_KEY);
-  const history = db.getConfig(HISTORY_KEY);
+async function readState(db: AppDatabase): Promise<WebsiteManagementState> {
+  const draft = await db.getConfig(DRAFT_KEY);
+  const history = await db.getConfig(HISTORY_KEY);
   return {
     draft: draft && isRecord(draft.content)
       ? draft.content as unknown as WebsiteContent
       : null,
-    published: readVersion(db),
+    published: await readVersion(db),
     history: Array.isArray(history?.versions)
       ? history.versions
           .filter((version): version is Record<string, unknown> =>
@@ -606,11 +606,11 @@ function readState(db: LocalDatabase): WebsiteManagementState {
   };
 }
 
-function currentContent(db: LocalDatabase, content: WebsiteContent, session: ApiSession): void {
-  syncCollection(db, 'activities', content.activities, session);
-  syncCollection(db, 'announcements', content.announcements, session);
-  syncCollection(db, 'directory', content.directory, session);
-  syncCollection(
+async function currentContent(db: AppDatabase, content: WebsiteContent, session: ApiSession): Promise<void> {
+  await syncCollection(db, 'activities', content.activities, session);
+  await syncCollection(db, 'announcements', content.announcements, session);
+  await syncCollection(db, 'directory', content.directory, session);
+  await syncCollection(
     db,
     'websiteStories',
     content.stories.map((story) => ({
@@ -619,10 +619,10 @@ function currentContent(db: LocalDatabase, content: WebsiteContent, session: Api
     })),
     session,
   );
-  syncCollection(db, 'publicDocuments', content.documents, session);
-  syncCollection(db, 'financialHighlights', content.financialHighlights, session);
-  const oldSettings = db.getDocument('settings/organization') || {};
-  db.setDocument(
+  await syncCollection(db, 'publicDocuments', content.documents, session);
+  await syncCollection(db, 'financialHighlights', content.financialHighlights, session);
+  const oldSettings = (await db.getDocument('settings/organization')) || {};
+  await db.setDocument(
     'settings/organization',
     {
       ...oldSettings,
@@ -633,20 +633,20 @@ function currentContent(db: LocalDatabase, content: WebsiteContent, session: Api
   );
 }
 
-function syncCollection<T extends { id: string }>(
-  db: LocalDatabase,
+async function syncCollection<T extends { id: string }>(
+  db: AppDatabase,
   collection: string,
   records: T[],
   session: ApiSession,
-): void {
+): Promise<void> {
   const keep = new Set(records.map((record) => record.id));
-  for (const existing of db.listDocuments(collection)) {
-    if (!keep.has(existing.id)) db.deleteDocument(`${collection}/${existing.id}`);
+  for (const existing of await db.listDocuments(collection)) {
+    if (!keep.has(existing.id)) await db.deleteDocument(`${collection}/${existing.id}`);
   }
   for (const record of records) {
     const data = { ...record } as Record<string, unknown>;
     delete data.id;
-    const existing = db.getDocument(`${collection}/${record.id}`);
+    const existing = await db.getDocument(`${collection}/${record.id}`);
     if (collection === 'activities') {
       data.createdBy = existing?.createdBy || session.uid;
       data.createdAt = existing?.createdAt || { __op: 'serverTimestamp' };
@@ -659,18 +659,18 @@ function syncCollection<T extends { id: string }>(
     } else if ('updatedAt' in data) {
       data.updatedAt = { __op: 'serverTimestamp' };
     }
-    db.setDocument(`${collection}/${record.id}`, data);
+    await db.setDocument(`${collection}/${record.id}`, data);
   }
 }
 
-function recordAudit(
-  db: LocalDatabase,
+async function recordAudit(
+  db: AppDatabase,
   session: ApiSession,
   action: string,
   summary: string,
-): void {
+): Promise<void> {
   const profile = session.profile || {};
-  db.setDocument(`activityLogs/${randomUUID()}`, {
+  await db.setDocument(`activityLogs/${randomUUID()}`, {
     actorUid: session.uid,
     actorName: String(profile.displayName || session.username).slice(0, 120),
     actorRole: String(profile.role || '').slice(0, 40),
@@ -710,9 +710,9 @@ type SessionReader = (request: Request) => Promise<ApiSession | null>;
 
 export function registerWebsiteManagement(
   app: Express,
-  db: LocalDatabase,
+  db: AppDatabase,
   readSession: SessionReader,
-  mediaDirectory: string,
+  mediaStore: MediaStore,
 ): void {
   const parseModelAssets = multer({
     storage: multer.memoryStorage(),
@@ -721,7 +721,7 @@ export function registerWebsiteManagement(
   }).array('assets', MAX_MODEL_FILES);
 
   app.post('/api/admin/website/models', async (request, response) => {
-    let uploadDirectory: string | null = null;
+    let uploadPrefix: string | null = null;
     try {
       const session = await readSession(request);
       requireWebsiteManager(session);
@@ -731,16 +731,14 @@ export function registerWebsiteManagement(
       const files = Array.isArray(request.files) ? request.files : [];
       const rootAsset = validateModelPackage(files);
       const modelId = randomUUID();
-      uploadDirectory = modelPackageDirectory(mediaDirectory, modelId);
-      mkdirSync(uploadDirectory, { recursive: true });
+      uploadPrefix = modelPackagePrefix(modelId);
       for (const file of files) {
-        const target = modelAssetPath(mediaDirectory, modelId, file.originalname);
-        mkdirSync(path.dirname(target), { recursive: true });
-        writeFileSync(target, file.buffer, { flag: 'wx' });
+        const key = modelAssetKey(modelId, file.originalname);
+        await mediaStore.put(key, file.buffer, modelContentType(file.originalname));
       }
-      db.withTransaction(() => {
-        recordAudit(
-          db,
+      await db.withTransaction(async (tx) => {
+        await recordAudit(
+          tx,
           session,
           'UPLOAD_WEBSITE_MODEL',
           `Uploaded unpublished 3D website model ${modelId}.`,
@@ -751,7 +749,13 @@ export function registerWebsiteManagement(
         url: modelAssetUrl('admin', modelId, rootAsset),
       });
     } catch (error) {
-      if (uploadDirectory) rmSync(uploadDirectory, { recursive: true, force: true });
+      if (uploadPrefix) {
+        try {
+          await mediaStore.deletePrefix(uploadPrefix);
+        } catch {
+          // Best-effort cleanup of partially uploaded model files.
+        }
+      }
       if (error instanceof multer.MulterError) {
         const status = error.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
         response.status(status).json({
@@ -768,29 +772,31 @@ export function registerWebsiteManagement(
   app.get('/api/admin/website/models/:modelId/:assetPath(*)', async (request, response) => {
     try {
       requireWebsiteManager(await readSession(request));
-      const filename = modelAssetPath(mediaDirectory, request.params.modelId, request.params.assetPath);
-      if (!existsSync(filename)) fail(404, 'The requested 3D model file was not found.');
-      response.setHeader('Content-Type', modelContentType(filename));
+      const key = modelAssetKey(request.params.modelId, request.params.assetPath);
+      const data = await mediaStore.get(key);
+      if (!data) fail(404, 'The requested 3D model file was not found.');
+      response.setHeader('Content-Type', modelContentType(key));
       response.setHeader('Cache-Control', 'private, no-store');
       response.setHeader('X-Content-Type-Options', 'nosniff');
-      response.send(readFileSync(filename));
+      response.send(data);
     } catch (error) {
       sendError(response, error);
     }
   });
 
-  app.get('/api/public/website/models/:modelId/:assetPath(*)', (request, response) => {
+  app.get('/api/public/website/models/:modelId/:assetPath(*)', async (request, response) => {
     try {
-      const published = readVersion(db);
+      const published = await readVersion(db);
       if (!published || !contentReferencesModel(published.content, request.params.modelId)) {
         fail(404, 'The requested 3D model file was not found.');
       }
-      const filename = modelAssetPath(mediaDirectory, request.params.modelId, request.params.assetPath);
-      if (!existsSync(filename)) fail(404, 'The requested 3D model file was not found.');
-      response.setHeader('Content-Type', modelContentType(filename));
+      const key = modelAssetKey(request.params.modelId, request.params.assetPath);
+      const data = await mediaStore.get(key);
+      if (!data) fail(404, 'The requested 3D model file was not found.');
+      response.setHeader('Content-Type', modelContentType(key));
       response.setHeader('Cache-Control', 'public, max-age=3600');
       response.setHeader('X-Content-Type-Options', 'nosniff');
-      response.send(readFileSync(filename));
+      response.send(data);
     } catch (error) {
       sendError(response, error);
     }
@@ -813,21 +819,24 @@ export function registerWebsiteManagement(
         ) {
           fail(400, 'Upload a valid PNG, JPEG, or WebP image.');
         }
-        mkdirSync(mediaDirectory, { recursive: true });
         const mediaId = `${randomUUID()}.${extension}`;
-        const filename = mediaPath(mediaDirectory, mediaId);
-        writeFileSync(filename, body, { flag: 'wx' });
+        const key = mediaKey(mediaId);
+        await mediaStore.put(key, body, type);
         try {
-          db.withTransaction(() => {
-            recordAudit(
-              db,
+          await db.withTransaction(async (tx) => {
+            await recordAudit(
+              tx,
               session,
               'UPLOAD_WEBSITE_IMAGE',
               `Uploaded unpublished website image ${mediaId}.`,
             );
           });
         } catch (error) {
-          unlinkSync(filename);
+          try {
+            await mediaStore.delete(key);
+          } catch {
+            // Best-effort cleanup if the audit log write fails.
+          }
           throw error;
         }
         response.status(201).json({
@@ -843,52 +852,58 @@ export function registerWebsiteManagement(
   app.get('/api/admin/website/media/:mediaId', async (request, response) => {
     try {
       requireWebsiteManager(await readSession(request));
-      const filename = mediaPath(mediaDirectory, request.params.mediaId);
-      if (!existsSync(filename)) fail(404, 'The requested image was not found.');
-      const type = path.extname(filename) === '.png'
+      const key = mediaKey(request.params.mediaId);
+      const data = await mediaStore.get(key);
+      if (!data) fail(404, 'The requested image was not found.');
+      const type = path.posix.extname(key) === '.png'
         ? 'image/png'
-        : path.extname(filename) === '.webp'
+        : path.posix.extname(key) === '.webp'
         ? 'image/webp'
         : 'image/jpeg';
       response.setHeader('Content-Type', type);
       response.setHeader('Cache-Control', 'private, no-store');
       response.setHeader('X-Content-Type-Options', 'nosniff');
-      response.send(readFileSync(filename));
+      response.send(data);
     } catch (error) {
       sendError(response, error);
     }
   });
 
-  app.get('/api/public/website/media/:mediaId', (request, response) => {
+  app.get('/api/public/website/media/:mediaId', async (request, response) => {
     try {
-      const published = readVersion(db);
+      const published = await readVersion(db);
       if (!published || !contentReferencesMedia(published.content, request.params.mediaId)) {
         fail(404, 'The requested image was not found.');
       }
-      const filename = mediaPath(mediaDirectory, request.params.mediaId);
-      if (!existsSync(filename)) fail(404, 'The requested image was not found.');
-      const type = path.extname(filename) === '.png'
+      const key = mediaKey(request.params.mediaId);
+      const data = await mediaStore.get(key);
+      if (!data) fail(404, 'The requested image was not found.');
+      const type = path.posix.extname(key) === '.png'
         ? 'image/png'
-        : path.extname(filename) === '.webp'
+        : path.posix.extname(key) === '.webp'
         ? 'image/webp'
         : 'image/jpeg';
       response.setHeader('Content-Type', type);
       response.setHeader('Cache-Control', 'public, max-age=3600');
       response.setHeader('X-Content-Type-Options', 'nosniff');
-      response.send(readFileSync(filename));
+      response.send(data);
     } catch (error) {
       sendError(response, error);
     }
   });
 
-  app.get('/api/public/website', (_request, response) => {
-    response.json({ content: publicContent(readVersion(db)) });
+  app.get('/api/public/website', async (_request, response) => {
+    try {
+      response.json({ content: publicContent(await readVersion(db)) });
+    } catch (error) {
+      sendError(response, error);
+    }
   });
 
   app.get('/api/admin/website', async (request, response) => {
     try {
       requireWebsiteManager(await readSession(request));
-      response.json(readState(db));
+      response.json(await readState(db));
     } catch (error) {
       sendError(response, error);
     }
@@ -899,9 +914,9 @@ export function registerWebsiteManagement(
       const session = await readSession(request);
       requireWebsiteManager(session);
       const content = validateWebsiteContent(request.body?.content);
-      db.withTransaction(() => {
-        db.saveConfig(DRAFT_KEY, { content, updatedAt: Date.now() });
-        recordAudit(db, session, 'SAVE_WEBSITE_DRAFT', 'Saved an unpublished website draft.');
+      await db.withTransaction(async (tx) => {
+        await tx.saveConfig(DRAFT_KEY, { content, updatedAt: Date.now() });
+        await recordAudit(tx, session, 'SAVE_WEBSITE_DRAFT', 'Saved an unpublished website draft.');
       });
       response.json({ ok: true });
     } catch (error) {
@@ -913,12 +928,12 @@ export function registerWebsiteManagement(
     try {
       const session = await readSession(request);
       requireWebsiteManager(session);
-      const storedDraft = db.getConfig(DRAFT_KEY);
+      const storedDraft = await db.getConfig(DRAFT_KEY);
       if (!storedDraft || !isRecord(storedDraft.content)) {
         fail(409, 'Save a website draft before publishing.');
       }
       const content = publishedContent(validateWebsiteContent(storedDraft.content));
-      const previous = readVersion(db);
+      const previous = await readVersion(db);
       const publishedAt = new Date().toISOString();
       const publishedBy = String(session.profile?.displayName || session.username);
       const nextVersion: WebsiteContentVersion = {
@@ -927,9 +942,9 @@ export function registerWebsiteManagement(
         publishedBy,
         content,
       };
-      db.withTransaction(() => {
-        currentContent(db, content, session);
-        const history = db.getConfig(HISTORY_KEY);
+      await db.withTransaction(async (tx) => {
+        await currentContent(tx, content, session);
+        const history = await tx.getConfig(HISTORY_KEY);
         const priorVersions = Array.isArray(history?.versions)
           ? history.versions.filter(isRecord)
           : [];
@@ -941,12 +956,12 @@ export function registerWebsiteManagement(
             content: previous.content,
           });
         }
-        db.saveConfig(HISTORY_KEY, {
+        await tx.saveConfig(HISTORY_KEY, {
           versions: priorVersions.slice(0, MAX_VERSIONS),
         });
-        db.saveConfig(PUBLISHED_KEY, nextVersion);
-        recordAudit(
-          db,
+        await tx.saveConfig(PUBLISHED_KEY, nextVersion);
+        await recordAudit(
+          tx,
           session,
           'PUBLISH_WEBSITE',
           `Published website version ${nextVersion.id}.`,
@@ -964,7 +979,7 @@ export function registerWebsiteManagement(
       requireWebsiteManager(session);
       const versionId = request.body?.versionId;
       if (typeof versionId !== 'string') fail(400, 'Choose a website version to restore.');
-      const history = db.getConfig(HISTORY_KEY);
+      const history = await db.getConfig(HISTORY_KEY);
       const version = Array.isArray(history?.versions)
         ? history.versions.find((item) => isRecord(item) && item.id === versionId)
         : undefined;
@@ -972,10 +987,10 @@ export function registerWebsiteManagement(
         fail(404, 'That website version is no longer available.');
       }
       const content = validateWebsiteContent(version.content);
-      db.withTransaction(() => {
-        db.saveConfig(DRAFT_KEY, { content, updatedAt: Date.now() });
-        recordAudit(
-          db,
+      await db.withTransaction(async (tx) => {
+        await tx.saveConfig(DRAFT_KEY, { content, updatedAt: Date.now() });
+        await recordAudit(
+          tx,
           session,
           'RESTORE_WEBSITE_DRAFT',
           `Restored website version ${versionId} to the unpublished draft.`,

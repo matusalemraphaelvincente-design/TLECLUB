@@ -7,6 +7,7 @@ import path from 'node:path';
 import express from 'express';
 import test from 'node:test';
 import { LocalDatabase } from './localDatabase';
+import { LocalMediaStore } from './mediaStore';
 import { registerWebsiteManagement } from './websiteManagement';
 import type { ApiSession } from './dataApi';
 
@@ -171,7 +172,7 @@ test('website management enforces access and keeps drafts private through publis
       if (identity === 'admin') return adminSession;
       return null;
     },
-    path.join(directory, 'media'),
+    new LocalMediaStore(path.join(directory, 'media')),
   );
   const server = createServer(app);
   server.listen(0, '127.0.0.1');
@@ -185,7 +186,7 @@ test('website management enforces access and keeps drafts private through publis
     server.close();
     server.closeAllConnections();
     await closed;
-    db.close();
+    await db.close();
     rmSync(directory, { recursive: true, force: true });
   });
 
@@ -270,7 +271,7 @@ test('website management enforces access and keeps drafts private through publis
   };
   assert.deepEqual(afterRestore.content.stories.map((story) => story.title), ['Draft v2']);
 
-  const auditActions = db.listDocuments('activityLogs').map((document) => document.data.action);
+  const auditActions = (await db.listDocuments('activityLogs')).map((document) => document.data.action);
   assert.deepEqual(new Set(auditActions), new Set([
     'SAVE_WEBSITE_DRAFT',
     'PUBLISH_WEBSITE',
@@ -294,7 +295,7 @@ test('custom 3D model packages are admin-only and remain private until publicati
       if (identity === 'admin') return adminSession;
       return null;
     },
-    path.join(directory, 'media'),
+    new LocalMediaStore(path.join(directory, 'media')),
   );
   const server = createServer(app);
   server.listen(0, '127.0.0.1');
@@ -308,7 +309,7 @@ test('custom 3D model packages are admin-only and remain private until publicati
     server.close();
     server.closeAllConnections();
     await closed;
-    db.close();
+    await db.close();
     rmSync(directory, { recursive: true, force: true });
   });
 
@@ -378,7 +379,7 @@ test('custom 3D model packages are admin-only and remain private until publicati
   assert.equal(unsafeResponse.status, 400);
   assert.equal((await unsafeResponse.json() as { error: string }).error.includes('local assets'), true);
 
-  const auditActions = db.listDocuments('activityLogs').map((document) => document.data.action);
+  const auditActions = (await db.listDocuments('activityLogs')).map((document) => document.data.action);
   assert.deepEqual(new Set(auditActions), new Set([
     'UPLOAD_WEBSITE_MODEL',
     'SAVE_WEBSITE_DRAFT',
